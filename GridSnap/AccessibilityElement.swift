@@ -89,7 +89,7 @@ class AccessibilityElement {
         return subrole == .systemDialog
     }
 
-    private var position: CGPoint? {
+    var position: CGPoint? {
         get {
             wrappedElement.getWrappedValue(.position)
         }
@@ -116,6 +116,21 @@ class AccessibilityElement {
     var frame: CGRect {
         guard let position = position, let size = size else { return .null }
         return .init(origin: position, size: size)
+    }
+
+    var canSetTileFrame: Bool {
+        wrappedElement.isValueSettable(.position) == true && wrappedElement.isValueSettable(.size) == true
+    }
+
+    /// Tile All checks the resulting frame. Keep the app's own accessibility
+    /// preferences intact and never resize a window just to measure its limits.
+    func setTileFrame(_ frame: CGRect) {
+        size = frame.size
+        // An app may clamp the size. Moving an oversized window into a
+        // right or bottom tile could push it onto a different display.
+        guard let resized = size, resized.width <= frame.width, resized.height <= frame.height else { return }
+        position = frame.origin
+        size = frame.size
     }
 
     func setFrame(_ frame: CGRect, adjustSizeFirst: Bool = true) {
@@ -174,6 +189,10 @@ class AccessibilityElement {
 
     var windowId: CGWindowID? {
         wrappedElement.getWindowId()
+    }
+
+    var title: String? {
+        wrappedElement.getValue(.title) as? String
     }
 
     func getWindowId() -> CGWindowID? {

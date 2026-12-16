@@ -107,21 +107,32 @@ class AppPickerWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+/// Desktop inputs and app activation used by the menu commands.
+struct WindowAccess {
+    var mouseLocation: () -> CGPoint = { NSEvent.mouseLocation }
+    var windows: () -> [AccessibilityElement] = AccessibilityElement.getAllWindowElements
+    var onScreenWindows: () -> [WindowInfo] = { WindowUtil.getWindowList() }
+    var activate: (pid_t) -> Void = { pid in
+        NSRunningApplication(processIdentifier: pid)?.activate(options: .activateIgnoringOtherApps)
+    }
+}
+
 class MultiWindowManager {
     private static let cascadeDelta: CGFloat = 30
     private static let tileGap: CGFloat = 2
 
-    private static func allWindowsOnScreen(windowElement: AccessibilityElement? = nil, sortByPID: Bool = false) -> (screens: UsableScreens, windows: [AccessibilityElement])? {
+    private static func allWindowsOnScreen(windowElement: AccessibilityElement? = nil, sortByPID: Bool = false,
+                                           access: WindowAccess = WindowAccess()) -> (screens: UsableScreens, windows: [AccessibilityElement])? {
         let screenDetection = ScreenDetection()
 
         // When called from the menu bar (windowElement == nil), the previously focused app's
         // front window may be on a different screen than the one the user is looking at.
-        // Use cursor position instead — the menu bar is always on the screen where the cursor is.
+        // Both the status item and the fallback menu target the screen under the pointer.
         let screens: UsableScreens?
         if let windowElement = windowElement {
             screens = screenDetection.detectScreens(using: windowElement)
         } else {
-            screens = screenDetection.detectScreensAtCursor()
+            screens = screenDetection.detectScreensAtCursor(access.mouseLocation())
         }
         guard let screens = screens else {
             NSSound.beep()
@@ -130,7 +141,7 @@ class MultiWindowManager {
 
         let currentScreen = screens.currentScreen
 
-        var windows = AccessibilityElement.getAllWindowElements()
+        var windows = access.windows()
         if sortByPID {
             windows.sort(by: { (w1: AccessibilityElement, w2: AccessibilityElement) -> Bool in
                 w1.pid ?? pid_t(0) > w2.pid ?? pid_t(0)
@@ -158,11 +169,126 @@ class MultiWindowManager {
         return (screens, actualWindows)
     }
 
-    static func tileAllWindowsOnScreen(windowElement: AccessibilityElement? = nil) {
-        guard let (screens, windows) = allWindowsOnScreen(windowElement: windowElement, sortByPID: true) else {
-            return
+    struct TileTarget: Equatable {
+        let window: AccessibilityElement
+        let info: WindowInfo
+
+        func matchesWindow(at frame: CGRect? = nil) -> Bool {
+            // Use the direct ID only. getWindowId() can guess from a PID and frame
+            // shared by two unrelated windows on different Spaces.
+            window.windowId == info.id && window.pid == info.pid && window.frame == (frame ?? info.frame) &&
+                window.isWindow == true && window.isSheet == false && window.isSystemDialog == false &&
+                window.isMinimized == false && window.isHidden == false
         }
-        applyTileRects(to: windows, visibleFrame: screens.currentScreen.adjustedVisibleFrame())
+    }
+
+    /// An app can report windows from several Spaces even when only one is on screen.
+    /// Match each AX window one-to-one against the Window Server's on-screen list.
+    static func tileAllTargets(on screen: NSScreen, access: WindowAccess) -> [TileTarget] {
+        let elements = Dictionary(grouping: access.windows(), by: \.windowId)
+        let snapshot = access.onScreenWindows()
+        let records = Dictionary(grouping: snapshot, by: \.id)
+        return snapshot.compactMap { info in
+            guard info.id != kCGNullWindowID, info.pid > 0, records[info.id]?.count == 1,
+                  info.isOnScreen, info.alpha > 0, info.level == CGWindowLevelForKey(.normalWindow),
+                  info.frame.width >= 100, info.frame.height >= 100,
+                  ScreenDetection.belongsToDisplay(info.frame, screen: screen),
+                  let matches = elements[info.id], matches.count == 1, let window = matches.first
+            else { return nil }
+            let target = TileTarget(window: window, info: info)
+            return target.matchesWindow() ? target : nil
+        }
+    }
+
+    enum TileFailure: String {
+        case fixed = "A window can’t be moved or resized. Minimize it and try again."
+        case noFit = "There isn’t enough room for usable windows. Try fewer windows or a larger display."
+        case changed = "The windows or display changed. Tiling stopped. Check the layout before trying again."
+        case refused = "An app wouldn’t fit its tile. GridSnap tried to restore the original positions. Check the windows before trying again."
+    }
+
+    @discardableResult
+    static func tileAllWindowsOnScreen(access: WindowAccess = WindowAccess(),
+                                       review: ((NSScreen, [TileTarget]) -> Bool)? = nil) -> TileFailure? {
+        let pointer = access.mouseLocation()
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) else { return .changed }
+        let visible = screen.adjustedVisibleFrame()
+        let targets = tileAllTargets(on: screen, access: access)
+        if let review {
+            guard review(screen, targets) else { return nil }
+            // Keep the display chosen before the dialog opened. Never silently add a
+            // window to a reviewed layout or substitute one with the same bounds.
+            let current = tileAllTargets(on: screen, access: access)
+            guard targets.sorted(by: { $0.info.id < $1.info.id }) ==
+                  current.sorted(by: { $0.info.id < $1.info.id }) else { return .changed }
+        }
+        guard !targets.isEmpty else { return nil }
+        guard targets.allSatisfy({ $0.window.canSetTileFrame }) else { return .fixed }
+        let bounds = visible.screenFlipped
+        var items = targets.map { AdaptiveLayout.Item(id: $0.info.id, frame: $0.info.frame) }
+
+        // AX doesn't give us universal minimum sizes. If an app enforces a
+        // larger size on a real move, allow one replan with that constraint.
+        attempts: for attempt in 0...1 {
+            guard let slots = AdaptiveLayout.plan(items, in: bounds) else { return .noFit }
+            var applied: [(TileTarget, CGRect)] = []
+            for (index, target) in targets.enumerated() {
+                guard NSScreen.screens.contains(screen), screen.adjustedVisibleFrame() == visible,
+                      target.matchesWindow(),
+                      access.onScreenWindows().filter({ $0.id == target.info.id }) == [target.info],
+                      let slot = slots[target.info.id] else {
+                    _ = restore(applied, screen: screen, visible: visible, access: access)
+                    return .changed
+                }
+                target.window.setTileFrame(slot)
+                let actual = target.window.frame
+                applied.append((target, actual))
+                // Terminals can round down to character increments. Accept
+                // that if the result stays usable and inside its own slot.
+                guard slot.contains(actual), actual.width >= AdaptiveLayout.floorSize.width,
+                      actual.height >= AdaptiveLayout.floorSize.height,
+                      slot.width - actual.width <= 32, slot.height - actual.height <= 32 else {
+                    let restored = restore(applied, screen: screen, visible: visible, access: access)
+                    guard restored, attempt == 0, !actual.isNull, !actual.isInfinite,
+                          actual.width > slot.width || actual.height > slot.height else { return .refused }
+                    items[index].minimum = CGSize(width: actual.width > slot.width ? actual.width : 0,
+                                                 height: actual.height > slot.height ? actual.height : 0)
+                    continue attempts
+                }
+                // Raise only this window. App-wide activation can switch Spaces.
+                target.window.raise()
+            }
+            // A later move can cause an earlier app to adjust its frame.
+            // Each recorded frame fit a disjoint slot. Verify they still hold.
+            guard applied.allSatisfy({ $0.0.matchesWindow(at: $0.1) }) else {
+                _ = restore(applied, screen: screen, visible: visible, access: access)
+                return .changed
+            }
+            return nil
+        }
+        return .refused
+    }
+
+    /// Only undo a move while the exact window is still on this display at
+    /// the position we observed. Do not overwrite later changes by the user.
+    private static func restore(_ applied: [(TileTarget, CGRect)], screen: NSScreen,
+                                visible: CGRect, access: WindowAccess) -> Bool {
+        var restored = true
+        for (target, frame) in applied.reversed() where frame != target.info.frame {
+            let matches = access.onScreenWindows().filter { $0.id == target.info.id }
+            guard NSScreen.screens.contains(screen), screen.adjustedVisibleFrame() == visible,
+                  matches.count == 1, let current = matches.first, current.isOnScreen,
+                  current.pid == target.info.pid, current.level == target.info.level,
+                  current.alpha > 0, current.frame == frame, target.matchesWindow(at: frame),
+                  ScreenDetection.belongsToDisplay(frame, screen: screen)
+            else {
+                restored = false
+                continue
+            }
+            target.window.setTileFrame(target.info.frame)
+            if target.window.frame != target.info.frame { restored = false }
+        }
+        return restored
     }
 
     static func cascadeAllWindowsOnScreen(windowElement: AccessibilityElement? = nil) {
@@ -359,7 +485,7 @@ class MultiWindowManager {
         }
     }
 
-    private static func applyTileRects(to windows: [AccessibilityElement], visibleFrame: CGRect) {
+    private static func applyTileRects(to windows: [AccessibilityElement], visibleFrame: CGRect, access: WindowAccess = WindowAccess()) {
         let ordered = sortedSpatially(windows)
         // Choose the grid that best preserves the windows' natural shape (e.g. ~1.6:1
         // terminals stay landscape) instead of forcing every tile toward a square.
@@ -372,21 +498,21 @@ class MultiWindowManager {
             if let pid = w.pid { seenPIDs.insert(pid) }
         }
         for pid in seenPIDs {
-            NSRunningApplication(processIdentifier: pid)?.activate(options: .activateIgnoringOtherApps)
+            access.activate(pid)
         }
     }
 
     // Called from the menu submenu — tile all windows belonging to a specific PID in a perfect grid
-    static func tileWindowsForPID(_ targetPID: pid_t, windowElement: AccessibilityElement? = nil) {
-        guard let (screens, windows) = allWindowsOnScreen(windowElement: windowElement, sortByPID: true) else { return }
+    static func tileWindowsForPID(_ targetPID: pid_t, windowElement: AccessibilityElement? = nil, access: WindowAccess = WindowAccess()) {
+        guard let (screens, windows) = allWindowsOnScreen(windowElement: windowElement, sortByPID: true, access: access) else { return }
         let filtered = windows.filter { $0.pid == targetPID }
         guard !filtered.isEmpty else { return }
-        applyTileRects(to: filtered, visibleFrame: screens.currentScreen.adjustedVisibleFrame())
+        applyTileRects(to: filtered, visibleFrame: screens.currentScreen.adjustedVisibleFrame(), access: access)
     }
 
     // Called from the menu submenu — cascade all windows belonging to a specific PID
-    static func cascadeWindowsForPID(_ targetPID: pid_t, windowElement: AccessibilityElement? = nil) {
-        guard let (screens, windows) = allWindowsOnScreen(windowElement: windowElement, sortByPID: true) else { return }
+    static func cascadeWindowsForPID(_ targetPID: pid_t, windowElement: AccessibilityElement? = nil, access: WindowAccess = WindowAccess()) {
+        guard let (screens, windows) = allWindowsOnScreen(windowElement: windowElement, sortByPID: true, access: access) else { return }
         let screenFrame = screens.currentScreen.adjustedVisibleFrame().screenFlipped
         let filtered = windows.filter { $0.pid == targetPID }
         guard !filtered.isEmpty else { return }

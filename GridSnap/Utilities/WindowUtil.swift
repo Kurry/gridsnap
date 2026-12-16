@@ -36,17 +36,24 @@ class WindowUtil {
                 let pid = pid_t(truncating: rawPid)
                 var processName: String?
                 if let rawProcessName { processName = String(rawProcessName) }
-                infos.append(WindowInfo(id: id, level: level, frame: frame, pid: pid, processName: processName))
+                // Quartz omits kCGWindowIsOnscreen for windows that aren't ordered on screen.
+                let onScreen: CFBoolean? = rawInfo.getValue(kCGWindowIsOnscreen)
+                let alpha: CFNumber? = rawInfo.getValue(kCGWindowAlpha)
+                infos.append(WindowInfo(id: id, level: level, frame: frame, pid: pid, processName: processName,
+                                        isOnScreen: onScreen.map(CFBooleanGetValue) ?? false,
+                                        alpha: alpha.map { Double(truncating: $0) } ?? 0))
             }
         }
         return infos
     }
 }
 
-struct WindowInfo {
+struct WindowInfo: Equatable {
     let id: CGWindowID
     let level: CGWindowLevel
     let frame: CGRect
     let pid: pid_t
     let processName: String?
+    let isOnScreen: Bool
+    let alpha: Double
 }

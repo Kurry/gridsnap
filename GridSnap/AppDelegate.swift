@@ -4,30 +4,53 @@ import Cocoa
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let accessibilityAuthorization = AccessibilityAuthorization()
-    private var statusItem: NSStatusItem!
+    private(set) var statusItem: NSStatusItem?
+    var windowAccess = WindowAccess()
     private var cascadeAppsSubmenu: NSMenu?
     private var tileAppsSubmenu: NSMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        // Hosted tests provide their own menu and windows, without prompting for access.
+        if NSClassFromString("XCTestCase") != nil { return }
+        #endif
         let trusted = accessibilityAuthorization.checkAccessibility {
-            self.setUp()
+            self.installStatusItem()
         }
-        if trusted { setUp() }
+        if trusted { installStatusItem() }
     }
 
-    private func setUp() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = statusItem.button {
+    func installStatusItem() {
+        // AppKit mirrors a single item onto each menu bar with room for it.
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: 18)
+        item.autosaveName = "GridSnap"
+        if let button = item.button {
+            button.setAccessibilityLabel("GridSnap")
+            button.toolTip = "GridSnap\nIf the icon is hidden on another display, Command-drag it toward the clock."
+            button.imageScaling = .scaleProportionallyDown
             if #available(macOS 11.0, *) {
-                button.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Cascade")
-            } else {
-                button.image = NSImage(named: NSImage.applicationIconName)
+                button.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "GridSnap")
+            }
+            if button.image == nil {
+                button.image = NSImage(named: "StatusTemplate")
+            }
+            if button.image == nil {
+                button.title = "G"
             }
         }
-        buildMenu()
+        item.menu = makeMenu()
+        statusItem = item
     }
 
-    private func buildMenu() {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // A crowded bar can hide even an item whose isVisible is true.
+        guard let menu = statusItem?.menu else { return true }
+        menu.popUp(positioning: nil, at: windowAccess.mouseLocation(), in: nil)
+        return false
+    }
+
+    func makeMenu() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
 
@@ -47,17 +70,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         tileItem.submenu = tileMenu
         menu.addItem(tileItem)
 
+        let tileAll = NSMenuItem(title: "Tile All Apps", action: #selector(tileAllApps), keyEquivalent: "")
+        tileAll.target = self
+        menu.addItem(tileAll)
+
+        let review = NSMenuItem(title: "Review Tile All Apps…", action: #selector(reviewTileAllApps), keyEquivalent: "")
+        review.target = self
+        menu.addItem(review)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
+        return menu
     }
 
     private func populateAppSubmenu(_ menu: NSMenu, action: Selector) {
         menu.removeAllItems()
-        let windows = AccessibilityElement.getAllWindowElements()
+        let windows = windowAccess.windows()
         var seen = Set<pid_t>()
         var apps: [(name: String, pid: pid_t, icon: NSImage?)] = []
         for w in windows {
@@ -88,17 +119,49 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func cascadeApp(sender: NSMenuItem) {
         guard let pid = sender.representedObject as? NSNumber else { return }
-        MultiWindowManager.cascadeWindowsForPID(pid_t(pid.int32Value))
+        MultiWindowManager.cascadeWindowsForPID(pid_t(pid.int32Value), access: windowAccess)
     }
 
     @objc private func tileApp(sender: NSMenuItem) {
         guard let pid = sender.representedObject as? NSNumber else { return }
-        MultiWindowManager.tileWindowsForPID(pid_t(pid.int32Value))
+        MultiWindowManager.tileWindowsForPID(pid_t(pid.int32Value), access: windowAccess)
+    }
+
+    @objc private func tileAllApps() {
+        runTileAll(review: false)
+    }
+
+    @objc private func reviewTileAllApps() {
+        runTileAll(review: true)
+    }
+
+    private func runTileAll(review: Bool) {
+        if let failure = MultiWindowManager.tileAllWindowsOnScreen(access: windowAccess, review: review ? confirmTiling : nil) {
+            AlertUtil.oneButtonAlert(question: "GridSnap couldn’t finish tiling", text: failure.rawValue)
+        }
+    }
+
+    func confirmTiling(on screen: NSScreen, targets: [MultiWindowManager.TileTarget]) -> Bool {
+        let alert = NSAlert()
+        if targets.isEmpty {
+            alert.messageText = "No eligible windows on \(screen.localizedName)"
+            alert.runModal()
+            return false
+        }
+        alert.messageText = "Tile \(targets.count) \(targets.count == 1 ? "window" : "windows") on \(screen.localizedName)?"
+        alert.informativeText = targets.map { target in
+            let app = target.info.processName ?? "Process \(target.info.pid)"
+            let title = target.window.title?.components(separatedBy: .newlines).joined(separator: " ") ?? ""
+            return "\(app)  ·  \(title.isEmpty ? "Window \(target.info.id)" : title)"
+        }.joined(separator: "\n")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Tile All Apps")
+        return alert.runModal() == .alertSecondButtonReturn
     }
 }
 
 extension AppDelegate: NSMenuDelegate {
-    func menuWillOpen(_ menu: NSMenu) {
+    func menuNeedsUpdate(_ menu: NSMenu) {
         if menu == cascadeAppsSubmenu {
             populateAppSubmenu(menu, action: #selector(cascadeApp))
         } else if menu == tileAppsSubmenu {

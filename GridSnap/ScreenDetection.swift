@@ -28,7 +28,7 @@ class ScreenDetection {
         return UsableScreens(currentScreen: sourceScreen, adjacentScreens: adjacentScreens, numScreens: screens.count, screensOrdered: screensOrdered)
     }
 
-    func detectScreensAtCursor() -> UsableScreens? {
+    func detectScreensAtCursor(_ location: CGPoint = NSEvent.mouseLocation) -> UsableScreens? {
         let screens = NSScreen.screens
         if screens.count == 1 {
             return detectScreens(using: nil)
@@ -36,13 +36,28 @@ class ScreenDetection {
 
         let screensOrdered = order(screens: screens)
 
-        guard let cursorScreen = screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+        guard let cursorScreen = screens.first(where: { $0.frame.contains(location) })
         else {
             return detectScreens(using: nil)
         }
 
         let adjacentScreens = adjacent(toFrameOfScreen: cursorScreen.frame, screens: screensOrdered)
         return UsableScreens(currentScreen: cursorScreen, adjacentScreens: adjacentScreens, numScreens: screens.count, screensOrdered: screensOrdered)
+    }
+
+    /// Tile All needs one unambiguous display. Never fall back to the main
+    /// screen for an off-screen frame or break an equal overlap by screen order.
+    static func belongsToDisplay(_ axFrame: CGRect, screen: NSScreen) -> Bool {
+        guard !axFrame.isEmpty, !axFrame.isInfinite,
+              axFrame.minX.isFinite, axFrame.minY.isFinite,
+              axFrame.width.isFinite, axFrame.height.isFinite else { return false }
+        let frame = axFrame.screenFlipped
+        func area(on display: NSScreen) -> CGFloat {
+            let overlap = frame.intersection(display.frame)
+            return overlap.isEmpty ? 0 : overlap.width * overlap.height
+        }
+        let overlap = area(on: screen)
+        return overlap > 0 && NSScreen.screens.allSatisfy { $0 == screen || area(on: $0) < overlap }
     }
 
     func screenContaining(_ rect: CGRect, screens: [NSScreen]) -> NSScreen? {
